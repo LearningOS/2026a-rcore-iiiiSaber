@@ -9,6 +9,11 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::RefMut;
 
+/// BigStride constant for stride scheduling (>= isize::MAX so pass >= 1 for all valid priorities)
+const BIG_STRIDE: u128 = isize::MAX as u128;
+/// Default process priority
+const DEFAULT_PRIO: u128 = 16;
+
 /// Task control block structure
 ///
 /// Directly save the contents that will not change during running
@@ -33,6 +38,40 @@ impl TaskControlBlock {
     pub fn get_user_token(&self) -> usize {
         let inner = self.inner_exclusive_access();
         inner.memory_set.token()
+    }
+
+    /// get stride
+    pub fn get_stride(&self) -> u128 {
+        let inner: RefMut<'_, TaskControlBlockInner> = self.inner_exclusive_access();
+        inner.stride
+    }
+
+    /// get pass
+    pub fn get_pass(&self) -> u128 {
+        let inner: RefMut<'_, TaskControlBlockInner> = self.inner_exclusive_access();
+        inner.pass
+    }
+
+    /// increment stride
+    pub fn stride_incr(&self) {
+        let mut inner: RefMut<'_, TaskControlBlockInner> = self.inner_exclusive_access();
+        inner.stride += inner.pass;
+    }
+
+    /// subtract base stride to keep stride values bounded
+    pub fn stride_sub(&self, base: u128) {
+        let mut inner: RefMut<'_, TaskControlBlockInner> = self.inner_exclusive_access();
+        inner.stride -= base;
+    }
+
+    /// set task priority and update scheduling pass
+    pub fn set_priority(&self, prio: isize) -> isize {
+        if prio < 2 {
+            return -1;
+        }
+        let mut inner = self.inner_exclusive_access();
+        inner.pass = BIG_STRIDE / (prio as u128);
+        prio
     }
 }
 
@@ -68,6 +107,9 @@ pub struct TaskControlBlockInner {
 
     /// Program break
     pub program_brk: usize,
+
+    pub pass: u128,
+    pub stride: u128,
 }
 
 impl TaskControlBlockInner {
@@ -118,6 +160,8 @@ impl TaskControlBlock {
                     exit_code: 0,
                     heap_bottom: user_sp,
                     program_brk: user_sp,
+                    pass: BIG_STRIDE / DEFAULT_PRIO,
+                    stride: 0,
                 })
             },
         };
@@ -191,6 +235,8 @@ impl TaskControlBlock {
                     exit_code: 0,
                     heap_bottom: parent_inner.heap_bottom,
                     program_brk: parent_inner.program_brk,
+                    pass: BIG_STRIDE / DEFAULT_PRIO,
+                    stride: 0,
                 })
             },
         });
@@ -200,6 +246,28 @@ impl TaskControlBlock {
         // **** access child PCB exclusively
         let trap_cx = task_control_block.inner_exclusive_access().get_trap_cx();
         trap_cx.kernel_sp = kernel_stack_top;
+        // return
+        task_control_block
+        // **** release child PCB
+        // ---- release parent PCB
+    }
+
+    /// spawn a child  task control block according elf_data
+    pub fn spawn(self: &Arc<Self>, elf_data: &[u8]) -> Arc<Self> {
+        // ---- access parent PCB exclusively
+        let mut parent_inner = self.inner_exclusive_access();
+        // copy user space(include trap context)
+        let task_control_block = Arc::new(TaskControlBlock::new(elf_data));
+        // add child
+        parent_inner.children.push(task_control_block.clone());
+
+        let mut child_inner = task_control_block.inner_exclusive_access();
+
+        // codex mention me i should add this. I forget at beginning.
+        // set parent for child
+        child_inner.parent = Some(Arc::downgrade(self));
+
+        drop(child_inner);
         // return
         task_control_block
         // **** release child PCB
