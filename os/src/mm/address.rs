@@ -94,6 +94,12 @@ impl From<VirtPageNum> for usize {
 }
 /// virtual address impl
 impl VirtAddr {
+    /// Reject addresses that are not sign-extended from bit 38.
+    pub(crate) fn from_canonical(addr: usize) -> Option<Self> {
+        let va = Self::from(addr);
+        (usize::from(va) == addr).then_some(va)
+    }
+
     /// Get the (floor) virtual page number
     pub fn floor(&self) -> VirtPageNum {
         VirtPageNum(self.0 / PAGE_SIZE)

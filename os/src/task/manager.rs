@@ -23,7 +23,29 @@ impl TaskManager {
     }
     /// Take a process out of the ready queue
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
-        self.ready_queue.pop_front()
+
+        // find minmimal 
+        
+        // gemini help me fix the syntax.
+        let min_idx = self
+            .ready_queue
+            .iter()
+            .enumerate()
+            .min_by(
+                |x, y| x.1.get_stride().cmp(&y.1.get_stride())
+            ).map(|(idx, _)| idx)?;
+        
+        let task = self.ready_queue.remove(min_idx)?;
+        let min_stride = task.get_stride();
+        if min_stride.checked_add(task.get_pass()).is_none() {
+            task.stride_sub(min_stride);
+            for ready in self.ready_queue.iter() {
+                ready.stride_sub(min_stride);
+            }
+        }
+
+        task.stride_incr();
+        Some(task)
     }
 }
 
