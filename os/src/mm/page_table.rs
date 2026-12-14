@@ -1,5 +1,8 @@
 //! Implementation of [`PageTableEntry`] and [`PageTable`].
-use super::{frame_alloc, FrameTracker, PhysAddr, PhysPageNum, StepByOne, VirtAddr, VirtPageNum};
+use super::{
+    frame_alloc, FrameTracker, PhysAddr, PhysPageNum, StepByOne, VPNRange, VirtAddr, VirtPageNum,
+};
+use crate::config::PAGE_SIZE;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -87,6 +90,26 @@ impl PageTable {
             frames: Vec::new(),
         }
     }
+    /// Find PageTableEntry by VirtPageNum, creating intermediate page tables fallibly.
+    fn try_find_pte_create(&mut self, vpn: VirtPageNum) -> Option<&mut PageTableEntry> {
+        let idxs = vpn.indexes();
+        let mut ppn = self.root_ppn;
+        let mut result: Option<&mut PageTableEntry> = None;
+        for (i, idx) in idxs.iter().enumerate() {
+            let pte = &mut ppn.get_pte_array()[*idx];
+            if i == 2 {
+                result = Some(pte);
+                break;
+            }
+            if !pte.is_valid() {
+                let frame = frame_alloc()?;
+                *pte = PageTableEntry::new(frame.ppn, PTEFlags::V);
+                self.frames.push(frame);
+            }
+            ppn = pte.ppn();
+        }
+        result
+    }
     /// Find PageTableEntry by VirtPageNum, create a frame for a 4KB page table if not exist
     fn find_pte_create(&mut self, vpn: VirtPageNum) -> Option<&mut PageTableEntry> {
         let idxs = vpn.indexes();
@@ -151,6 +174,66 @@ impl PageTable {
             let aligned_pa_usize: usize = aligned_pa.into();
             (aligned_pa_usize + offset).into()
         })
+    }
+    /// Map a range of virtual pages to freshly allocated frames, rolling back on OOM.
+    pub(super) fn map_framed_range(
+        &mut self,
+        range: VPNRange,
+        flags: PTEFlags,
+    ) -> Option<Vec<(VirtPageNum, FrameTracker)>> {
+        let mut mapped = Vec::new();
+        for vpn in range {
+            let Some(frame) = frame_alloc() else {
+                for (mapped_vpn, _) in mapped {
+                    self.unmap(mapped_vpn);
+                }
+                return None;
+            };
+            let Some(pte) = self.try_find_pte_create(vpn) else {
+                for (mapped_vpn, _) in mapped {
+                    self.unmap(mapped_vpn);
+                }
+                return None;
+            };
+            if pte.is_valid() {
+                for (mapped_vpn, _) in mapped {
+                    self.unmap(mapped_vpn);
+                }
+                return None;
+            }
+            *pte = PageTableEntry::new(frame.ppn, flags | PTEFlags::V);
+            mapped.push((vpn, frame));
+        }
+        Some(mapped)
+    }
+    /// Translate a canonical user virtual address, checking U and requested access flags.
+    pub(crate) fn translate_user_addr(&self, addr: usize, access: PTEFlags) -> Option<PhysAddr> {
+        let va = VirtAddr::from_canonical(addr)?;
+        let pte = self.translate(va.floor())?;
+        if !pte.is_valid() || !pte.flags().contains(PTEFlags::U | access) {
+            return None;
+        }
+        let page: PhysAddr = pte.ppn().into();
+        Some(PhysAddr(page.0 + va.page_offset()))
+    }
+    /// Copy bytes into user memory after validating the entire destination range.
+    pub(crate) fn copy_to_user(&self, start: usize, mut data: &[u8]) -> Option<()> {
+        let end = start.checked_add(data.len())?;
+        let mut spans = Vec::new();
+        let mut addr = start;
+        while addr < end {
+            let pa = self.translate_user_addr(addr, PTEFlags::W)?;
+            let len = (PAGE_SIZE - addr % PAGE_SIZE).min(end - addr);
+            spans.push((pa, len));
+            addr += len;
+        }
+        for (pa, len) in spans {
+            let (chunk, rest) = data.split_at(len);
+            // SAFETY: Every destination byte was validated as mapped, user-accessible, and writable.
+            unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), pa.0 as *mut u8, len) };
+            data = rest;
+        }
+        Some(())
     }
     /// get the token from the page table
     pub fn token(&self) -> usize {
