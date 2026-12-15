@@ -14,6 +14,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefMut;
+use core::cmp::max;
 
 /// Process Control Block
 pub struct ProcessControlBlock {
@@ -47,6 +48,19 @@ pub struct ProcessControlBlockInner {
     pub mutex_list: Vec<Option<Arc<dyn Mutex>>>,
     /// semaphore list
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
+
+    /// deadlock detect enabled
+    pub deadlock_detect_enabled: bool,
+
+    /// available resource
+    pub available: Vec<usize>,
+
+    /// allocated resource
+    pub allocation: Vec<Vec<usize>>,
+
+    /// needed resource
+    pub need: Vec<Vec<usize>>,
+
     /// condvar list
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
 }
@@ -81,6 +95,76 @@ impl ProcessControlBlockInner {
     /// get a task with tid in this process
     pub fn get_task(&self, tid: usize) -> Arc<TaskControlBlock> {
         self.tasks[tid].as_ref().unwrap().clone()
+    }
+
+    /// enable deadlock detect
+    pub fn enable_deadlock_detect(&mut self) {
+        self.deadlock_detect_enabled = true;
+    }
+
+    /// disable deadlock detect
+    pub fn disenable_deadlock_detect(&mut self) {
+        self.deadlock_detect_enabled = false;
+    }
+
+    /// ensure matrix size covers `(row, column)`
+    pub fn ensure_size(&mut self, row: usize, column: usize) {
+        let max_column = max(self.available.len(), column + 1);
+        if self.available.len() < max_column {
+            self.available.resize(max_column, 0);
+
+            for each_row in &mut self.allocation {
+                each_row.resize(max_column, 0);
+            }
+
+            for each_row in &mut self.need {
+                each_row.resize(max_column, 0);
+            }
+        }
+
+        if self.allocation.len() < row + 1 {
+            self.allocation.resize(row + 1, vec![0_usize; max_column]);
+        }
+
+        if self.need.len() < row + 1 {
+            self.need.resize(row + 1, vec![0_usize; max_column]);
+        }
+    }
+
+    /// check whether current resource state is deadlocked
+    pub fn has_deadlock(&self) -> bool {
+        let mut work = self.available.clone();
+        let mut finish = vec![false; self.allocation.len()];
+
+        loop {
+            let mut processed = false;
+            for (i, thread) in finish.iter_mut().enumerate() {
+                if *thread {
+                    continue;
+                }
+
+                let mut ok = true;
+                for j in 0..work.len() {
+                    if self.need[i][j] > work[j] {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    *thread = true;
+
+                    work.iter_mut()
+                        .enumerate()
+                        .for_each(|(j, x)| *x += self.allocation[i][j]);
+                    processed = true;
+                }
+            }
+            if !processed {
+                break;
+            }
+        }
+
+        finish.iter().any(|&f| !f)
     }
 }
 
@@ -118,6 +202,10 @@ impl ProcessControlBlock {
                     task_res_allocator: RecycleAllocator::new(),
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
+                    deadlock_detect_enabled: false,
+                    available: Vec::new(),
+                    allocation: Vec::new(),
+                    need: Vec::new(),
                     condvar_list: Vec::new(),
                 })
             },
@@ -244,6 +332,10 @@ impl ProcessControlBlock {
                     task_res_allocator: RecycleAllocator::new(),
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
+                    deadlock_detect_enabled: false,
+                    available: Vec::new(),
+                    allocation: Vec::new(),
+                    need: Vec::new(),
                     condvar_list: Vec::new(),
                 })
             },
