@@ -1,6 +1,10 @@
 //! Implementation of [`PageTableEntry`] and [`PageTable`].
 
-use super::{frame_alloc, FrameTracker, PhysPageNum, StepByOne, VirtAddr, VirtPageNum};
+use super::{
+    frame_alloc, FrameTracker, PhysAddr, PhysPageNum, StepByOne, VPNRange, VirtAddr, VirtPageNum,
+};
+use crate::config::PAGE_SIZE;
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use bitflags::*;
@@ -75,17 +79,24 @@ impl PageTableEntry {
 /// page table structure
 pub struct PageTable {
     root_ppn: PhysPageNum,
-    frames: Vec<FrameTracker>,
+    frames: Vec<PageTableFrame>,
 }
 
-/// Assume that it won't oom when creating/mapping.
+struct PageTableFrame {
+    _frame: FrameTracker,
+    parent: Option<(PhysPageNum, usize)>,
+}
+
 impl PageTable {
-    /// Create a new page table
+    /// Create a new page table, requiring an available root frame.
     pub fn new() -> Self {
         let frame = frame_alloc().unwrap();
         PageTable {
             root_ppn: frame.ppn,
-            frames: vec![frame],
+            frames: vec![PageTableFrame {
+                _frame: frame,
+                parent: None,
+            }],
         }
     }
     /// Temporarily used to get arguments from user space.
@@ -107,9 +118,12 @@ impl PageTable {
                 break;
             }
             if !pte.is_valid() {
-                let frame = frame_alloc().unwrap();
+                let frame = frame_alloc()?;
                 *pte = PageTableEntry::new(frame.ppn, PTEFlags::V);
-                self.frames.push(frame);
+                self.frames.push(PageTableFrame {
+                    _frame: frame,
+                    parent: Some((ppn, *idx)),
+                });
             }
             ppn = pte.ppn();
         }
@@ -133,12 +147,46 @@ impl PageTable {
         }
         result
     }
-    /// set the map between virtual page number and physical page number
+    /// Map a page, requiring enough frames for any new tables.
     #[allow(unused)]
     pub fn map(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
-        let pte = self.find_pte_create(vpn).unwrap();
+        self.try_map(vpn, ppn, flags)
+            .expect("out of memory allocating a page table");
+    }
+
+    fn try_map(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) -> Option<()> {
+        let pte = self.find_pte_create(vpn)?;
         assert!(!pte.is_valid(), "vpn {:?} is mapped before mapping", vpn);
         *pte = PageTableEntry::new(ppn, flags | PTEFlags::V);
+        Some(())
+    }
+
+    /// Map fresh frames after the caller has checked the range for overlap.
+    pub(super) fn map_framed_range(
+        &mut self,
+        range: VPNRange,
+        flags: PTEFlags,
+    ) -> Option<BTreeMap<VirtPageNum, FrameTracker>> {
+        let old_frame_count = self.frames.len();
+        let mut data_frames = BTreeMap::new();
+        let result = range.into_iter().try_for_each(|vpn| {
+            let frame = frame_alloc()?;
+            self.try_map(vpn, frame.ppn, flags)?;
+            data_frames.insert(vpn, frame);
+            Some(())
+        });
+        if result.is_none() {
+            for &vpn in data_frames.keys() {
+                self.unmap(vpn);
+            }
+            // Undo new page-table links from the leaves toward the root.
+            for table in self.frames.drain(old_frame_count..).rev() {
+                let (parent, index) = table.parent.unwrap();
+                parent.get_pte_array()[index] = PageTableEntry::empty();
+            }
+            return None;
+        }
+        Some(data_frames)
     }
     /// remove the map between virtual page number and physical page number
     #[allow(unused)]
@@ -149,7 +197,40 @@ impl PageTable {
     }
     /// get the page table entry from the virtual page number
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
-        self.find_pte(vpn).map(|pte| *pte)
+        self.find_pte(vpn).filter(|pte| pte.is_valid()).copied()
+    }
+
+    /// Resolve a user address for the requested access using the kernel's identity mapping.
+    pub(crate) fn translate_user_addr(&self, addr: usize, access: PTEFlags) -> Option<PhysAddr> {
+        let va = VirtAddr::from_canonical(addr)?;
+        let pte = self.translate(va.floor())?;
+        let flags = pte.flags();
+        // Sv39 reserves writable entries that lack read permission.
+        if !flags.contains(PTEFlags::U | access) || flags.contains(PTEFlags::W) && !pte.readable() {
+            return None;
+        }
+        let page: PhysAddr = pte.ppn().into();
+        Some(PhysAddr(page.0 + va.page_offset()))
+    }
+
+    /// Copy to user memory after validating the entire destination range.
+    pub(crate) fn copy_to_user(&self, start: usize, mut data: &[u8]) -> Option<()> {
+        let end = start.checked_add(data.len())?;
+        let mut spans = Vec::new();
+        let mut addr = start;
+        while addr < end {
+            let pa = self.translate_user_addr(addr, PTEFlags::W)?;
+            let len = (PAGE_SIZE - addr % PAGE_SIZE).min(end - addr);
+            spans.push((pa, len));
+            addr += len;
+        }
+        for (pa, len) in spans {
+            let (chunk, rest) = data.split_at(len);
+            // The validated user frame is writable through the kernel's identity mapping.
+            unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), pa.0 as *mut u8, len) };
+            data = rest;
+        }
+        Some(())
     }
     /// get the token from the page table
     pub fn token(&self) -> usize {

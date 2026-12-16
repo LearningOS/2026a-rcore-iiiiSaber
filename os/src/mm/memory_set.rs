@@ -1,6 +1,6 @@
 //! Implementation of [`MapArea`] and [`MemorySet`].
 
-use super::{frame_alloc, FrameTracker};
+use super::{frame_alloc, frame_allocator::available_frames, FrameTracker};
 use super::{PTEFlags, PageTable, PageTableEntry};
 use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use super::{StepByOne, VPNRange};
@@ -37,6 +37,7 @@ lazy_static! {
 pub struct MemorySet {
     page_table: PageTable,
     areas: Vec<MapArea>,
+    mmap_frames: BTreeMap<VirtPageNum, FrameTracker>,
 }
 
 impl MemorySet {
@@ -45,6 +46,7 @@ impl MemorySet {
         Self {
             page_table: PageTable::new(),
             areas: Vec::new(),
+            mmap_frames: BTreeMap::new(),
         }
     }
     /// Get the page table token
@@ -233,6 +235,59 @@ impl MemorySet {
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
         self.page_table.translate(vpn)
     }
+
+    /// Install anonymous mappings in this address space.
+    pub(crate) fn mmap(
+        &mut self,
+        start: usize,
+        len: usize,
+        permission: MapPermission,
+    ) -> Option<()> {
+        let range = Self::mmap_range(start, len)?;
+        if len.div_ceil(PAGE_SIZE) > available_frames()
+            || range.into_iter().any(|vpn| self.translate(vpn).is_some())
+        {
+            return None;
+        }
+        let flags = PTEFlags::from_bits(permission.bits()).unwrap();
+        self.mmap_frames
+            .extend(self.page_table.map_framed_range(range, flags)?);
+        Some(())
+    }
+
+    /// Remove anonymous mappings only after verifying the entire range.
+    pub(crate) fn munmap(&mut self, start: usize, len: usize) -> Option<()> {
+        let range = Self::mmap_range(start, len)?;
+        if range
+            .into_iter()
+            .any(|vpn| !self.mmap_frames.contains_key(&vpn))
+        {
+            return None;
+        }
+        for vpn in range {
+            self.page_table.unmap(vpn);
+            self.mmap_frames.remove(&vpn);
+        }
+        Some(())
+    }
+
+    fn mmap_range(start: usize, len: usize) -> Option<VPNRange> {
+        let start_va = VirtAddr::from_canonical(start)?;
+        if !start_va.aligned() {
+            return None;
+        }
+        let first = start_va.floor();
+        let end = VirtPageNum(first.0 + len.div_ceil(PAGE_SIZE));
+        if len != 0 {
+            let last = VirtAddr::from_canonical(start.checked_add(len - 1)?)?;
+            // A contiguous range stays within one canonical half of Sv39.
+            if last.floor().0 + 1 != end.0 {
+                return None;
+            }
+        }
+        Some(VPNRange::new(first, end))
+    }
+
     /// shrink the area to new_end
     #[allow(unused)]
     pub fn shrink_to(&mut self, start: VirtAddr, new_end: VirtAddr) -> bool {
@@ -256,7 +311,14 @@ impl MemorySet {
             .iter_mut()
             .find(|area| area.vpn_range.get_start() == start.floor())
         {
-            area.append_to(&mut self.page_table, new_end.ceil());
+            let new_end = new_end.ceil();
+            if VPNRange::new(area.vpn_range.get_end(), new_end)
+                .into_iter()
+                .any(|vpn| self.page_table.translate(vpn).is_some())
+            {
+                return false;
+            }
+            area.append_to(&mut self.page_table, new_end);
             true
         } else {
             false

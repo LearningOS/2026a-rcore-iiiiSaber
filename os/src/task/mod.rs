@@ -15,6 +15,7 @@ mod switch;
 mod task;
 
 use crate::loader::{get_app_data, get_num_app};
+use crate::mm::MapPermission;
 use crate::sync::UPSafeCell;
 use crate::trap::TrapContext;
 use alloc::vec::Vec;
@@ -201,4 +202,38 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
 /// Change the current 'Running' task's program break
 pub fn change_program_brk(size: i32) -> Option<usize> {
     TASK_MANAGER.change_current_program_brk(size)
+}
+
+/// Record a syscall for the currently running task.
+pub(crate) fn record_syscall(syscall_id: usize) {
+    let mut inner = TASK_MANAGER.inner.exclusive_access();
+    let current = inner.current_task;
+    *inner.tasks[current]
+        .syscall_counts
+        .entry(syscall_id)
+        .or_default() += 1;
+}
+
+/// Return the current task's call count for a syscall ID.
+pub(crate) fn syscall_count(syscall_id: usize) -> usize {
+    let inner = TASK_MANAGER.inner.exclusive_access();
+    inner.tasks[inner.current_task]
+        .syscall_counts
+        .get(&syscall_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Add an anonymous mapping to the current task.
+pub(crate) fn mmap_current(start: usize, len: usize, permission: MapPermission) -> Option<()> {
+    let mut inner = TASK_MANAGER.inner.exclusive_access();
+    let current = inner.current_task;
+    inner.tasks[current].memory_set.mmap(start, len, permission)
+}
+
+/// Remove anonymous mappings from the current task.
+pub(crate) fn munmap_current(start: usize, len: usize) -> Option<()> {
+    let mut inner = TASK_MANAGER.inner.exclusive_access();
+    let current = inner.current_task;
+    inner.tasks[current].memory_set.munmap(start, len)
 }
