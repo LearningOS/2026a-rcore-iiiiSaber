@@ -231,6 +231,18 @@ impl TaskControlBlock {
         // ---- release parent PCB
     }
 
+    /// Spawn a new child process from an ELF image without cloning parent memory.
+    pub fn spawn(self: &Arc<Self>, elf_data: &[u8]) -> Arc<Self> {
+        let mut parent_inner = self.inner_exclusive_access();
+        let child_task = Arc::new(TaskControlBlock::new(elf_data));
+        {
+            let mut child_inner = child_task.inner_exclusive_access();
+            child_inner.parent = Some(Arc::downgrade(self));
+        }
+        parent_inner.children.push(child_task.clone());
+        child_task
+    }
+
     /// get pid of process
     pub fn getpid(&self) -> usize {
         self.pid.0
